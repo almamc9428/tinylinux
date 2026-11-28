@@ -6,8 +6,8 @@ on:
 env:
   # ===== EDIT THESE (only if you want) =====
   DISTRO_NAME: "tinylinux"
-  TC_SERIES: "16.x"        # Tiny Core folder on the mirror
-  TC_VER: "16.0"           # Tiny Core version
+  TC_SERIES: "17.x"        # Tiny Core folder on the mirror
+  TC_VER: "17.1"           # Tiny Core version
   # Apps baked in. KERNEL gets auto-replaced with the right kernel version.
   # Deps are fetched automatically. Missing names are skipped (see log).
   PACKAGES: "Xorg-7.7 flwm_topside wbar aterm nano firefox wifi firmware-iwlwifi wireless-KERNEL graphics-KERNEL alsa alsa-modules-KERNEL"
