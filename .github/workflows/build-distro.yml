@@ -1,0 +1,125 @@
+name: Build my Tiny Core distro (UEFI + BIOS)
+
+on:
+  workflow_dispatch:   # gives you a "Run workflow" button
+
+env:
+  # ===== EDIT THESE (only if you want) =====
+  DISTRO_NAME: "tinylinux"
+  TC_SERIES: "16.x"        # Tiny Core folder on the mirror
+  TC_VER: "16.0"           # Tiny Core version
+  # Apps baked in. KERNEL gets auto-replaced with the right kernel version.
+  # Deps are fetched automatically. Missing names are skipped (see log).
+  PACKAGES: "Xorg-7.7 flwm_topside wbar aterm nano firefox wifi firmware-iwlwifi wireless-KERNEL graphics-KERNEL alsa alsa-modules-KERNEL"
+  # =========================================
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y xorriso isolinux syslinux-utils wget grub-efi-amd64-bin grub-pc-bin mtools dosfstools
+
+      - name: Download base ISO
+        run: |
+          BASE="http://tinycorelinux.net/${TC_SERIES}/x86_64/release"
+          wget -q "$BASE/CorePure64-${TC_VER}.iso" -O base.iso
+          ls -lh base.iso
+
+      - name: Unpack ISO
+        run: |
+          mkdir -p mnt iso
+          sudo mount -o loop,ro base.iso mnt
+          cp -a mnt/. iso/
+          sudo umount mnt
+          chmod -R u+w iso
+          ls iso/boot
+
+      - name: Bake in apps
+        run: |
+          REPO="http://tinycorelinux.net/${TC_SERIES}/x86_64/tcz"
+          OPT="iso/cde/optional"
+          mkdir -p "$OPT"
+
+          # find kernel version from inside the initrd
+          KVER=$(zcat iso/boot/corepure64.gz | cpio -t 2>/dev/null | grep -o 'lib/modules/[^/]*' | sort -u | head -1 | cut -d/ -f3 || true)
+          echo "Kernel: $KVER"
+
+          get_ext() {
+            n="${1%.tcz}"
+            [ -f "$OPT/$n.tcz" ] && return 0
+            wget -q -P "$OPT" "$REPO/$n.tcz" || { echo "MISSING: $n"; return 1; }
+            wget -q -P "$OPT" "$REPO/$n.tcz.md5.txt" || true
+            if wget -q -O "$OPT/$n.tcz.dep" "$REPO/$n.tcz.dep"; then
+              for d in $(cat "$OPT/$n.tcz.dep"); do get_ext "$d" || true; done
+            else
+              rm -f "$OPT/$n.tcz.dep"
+            fi
+            return 0
+          }
+
+          : > iso/cde/onboot.lst
+          for p in $PACKAGES; do
+            p="${p//KERNEL/$KVER}"
+            if get_ext "$p"; then echo "${p%.tcz}.tcz" >> iso/cde/onboot.lst; fi
+          done
+          echo "--- onboot.lst ---"; cat iso/cde/onboot.lst
+          du -sh "$OPT"
+
+      - name: Add UEFI boot (GRUB)
+        run: |
+          mkdir -p iso/boot/grub
+          cat > iso/boot/grub/grub.cfg <<EOF
+          set timeout=3
+          set default=0
+          menuentry "${DISTRO_NAME}" {
+            linux /boot/vmlinuz64 cde quiet mitigations=off
+            initrd /boot/corepure64.gz
+          }
+          menuentry "${DISTRO_NAME} (safe mode, verbose)" {
+            linux /boot/vmlinuz64 cde
+            initrd /boot/corepure64.gz
+          }
+          EOF
+          sed -i 's/^[[:space:]]*//' iso/boot/grub/grub.cfg
+
+          cat > embed.cfg <<'EOF'
+          search --no-floppy --file --set=root /boot/vmlinuz64
+          set prefix=($root)/boot/grub
+          configfile ($root)/boot/grub/grub.cfg
+          EOF
+          sed -i 's/^[[:space:]]*//' embed.cfg
+
+          grub-mkstandalone -O x86_64-efi \
+            --modules="part_gpt part_msdos fat iso9660 search search_fs_file normal linux configfile all_video" \
+            --locales="" --themes="" --fonts="" \
+            -o bootx64.efi "boot/grub/grub.cfg=./embed.cfg"
+
+          dd if=/dev/zero of=iso/boot/grub/efiboot.img bs=1M count=16
+          mkfs.vfat iso/boot/grub/efiboot.img
+          mmd -i iso/boot/grub/efiboot.img ::/EFI ::/EFI/BOOT
+          mcopy -i iso/boot/grub/efiboot.img bootx64.efi ::/EFI/BOOT/BOOTX64.EFI
+
+      - name: Speed tweaks for old BIOS boot menu
+        run: |
+          sed -i '/^[[:space:]]*append/ s/$/ cde quiet mitigations=off/' iso/boot/isolinux/isolinux.cfg || true
+
+      - name: Build new ISO
+        run: |
+          xorriso -as mkisofs \
+            -iso-level 3 -full-iso9660-filenames \
+            -volid "${DISTRO_NAME}" \
+            -eltorito-boot boot/isolinux/isolinux.bin \
+            -eltorito-catalog boot/isolinux/boot.cat \
+            -no-emul-boot -boot-load-size 4 -boot-info-table \
+            -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin \
+            -eltorito-alt-boot -e boot/grub/efiboot.img -no-emul-boot \
+            -isohybrid-gpt-basdat \
+            -o "${DISTRO_NAME}.iso" iso/
+          ls -lh "${DISTRO_NAME}.iso"
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DISTRO_NAME }}-iso
+          path: ${{ env.DISTRO_NAME }}.iso
